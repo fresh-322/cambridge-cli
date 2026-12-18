@@ -1,0 +1,124 @@
+#!/usr/bin/env python3
+"""Look up a word or phrase in the online Cambridge English Dictionary."""
+
+import argparse
+import os
+import re
+import subprocess
+import sys
+from urllib.error import HTTPError, URLError
+from urllib.parse import urlencode
+from urllib.request import Request, urlopen
+
+from bs4 import BeautifulSoup
+
+
+SEARCH_URL = "https://dictionary.cambridge.org/search/english/direct/"
+TERMINAL_CONTROLS = re.compile(r"[\x00-\x08\x0e-\x1f\x7f-\x9f]")
+
+
+def text_of(node):
+    if node is None:
+        return ""
+    return " ".join(TERMINAL_CONTROLS.sub("", node.get_text()).split())
+
+
+def entry_heading(entry, term):
+    if entry is None:
+        return term, []
+
+    header = entry.select_one(".dpos-h, .dphrase-title, .dphrase-h")
+    if header is None:
+        return term, []
+
+    word = text_of(header.select_one(".headword, .dphrase, .hw")) or term
+    part = text_of(header.select_one(".pos"))
+    title = f"{word} ({part})" if part else word
+
+    pronunciations = []
+    for region in ("uk", "us"):
+        ipa = text_of(header.select_one(f".{region} .ipa"))
+        if ipa:
+            pronunciations.append(f"{region.upper()} /{ipa.strip('/')}/")
+    return title, pronunciations
+
+
+def definition_lines(html, term, example_limit):
+    soup = BeautifulSoup(html, "html.parser")
+    previous_entry = None
+    sense_number = 0
+    lines = []
+
+    for block in soup.select(".ddef_block"):
+        definition = text_of(block.select_one(".ddef_d")).rstrip(":")
+        if not definition:
+            continue
+
+        entry = block.find_parent(class_=["entry-body__el", "dphrase-block"])
+        if not lines or entry is not previous_entry:
+            if lines:
+                lines.append("")
+            title, pronunciations = entry_heading(entry, term)
+            lines.append(title)
+            if pronunciations:
+                lines.append("  " + "   ".join(pronunciations))
+            previous_entry = entry
+            sense_number = 0
+
+        sense_number += 1
+        level = text_of(block.select_one(".ddef_h .epp-xref"))
+        level_label = f"[{level}] " if level else ""
+        lines.append(f"  {sense_number}. {level_label}{definition}")
+        if example_limit:
+            for example in block.select(".dexamp .deg", limit=example_limit):
+                lines.append(f"     • {text_of(example)}")
+
+    return lines
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("term", nargs="+", help="word or phrase to look up")
+    parser.add_argument(
+        "-e", "--examples", type=int, default=1,
+        help="maximum examples per definition (default: 1, use 0 to hide)",
+    )
+    args = parser.parse_args()
+    term = " ".join(" ".join(args.term).split())
+    if not term:
+        parser.error("enter a word or phrase")
+    if args.examples < 0:
+        parser.error("--examples must be zero or greater")
+
+    search_url = f"{SEARCH_URL}?{urlencode({'q': term})}"
+    request = Request(search_url, headers={"User-Agent": "CambridgeTerminalLookup/1.0"})
+    try:
+        with urlopen(request, timeout=12) as response:
+            html = response.read()
+            page_url = response.geturl()
+    except HTTPError as error:
+        print(f"Cambridge returned HTTP {error.code}. Open {search_url}", file=sys.stderr)
+        return 1
+    except (URLError, OSError) as error:
+        print(f"Could not reach Cambridge Dictionary ({error}).", file=sys.stderr)
+        return 1
+
+    lines = definition_lines(html, term, args.examples)
+    if not lines:
+        print(f"No definitions found for {term!r}. Open {page_url}", file=sys.stderr)
+        return 1
+
+    lines.extend(["", f"Cambridge Dictionary · {page_url}", ""])
+    output = "\n".join(lines)
+    if sys.stdout.isatty() and os.environ.get("TERM") != "dumb":
+        try:
+            return subprocess.run(["less"], input=output, text=True).returncode
+        except FileNotFoundError:
+            pass
+
+    sys.stdout.write(output)
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
